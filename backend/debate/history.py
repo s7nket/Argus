@@ -231,7 +231,17 @@ def _make_store():
         logger.info("MONGODB_URI unset — using the file store")
         return FileStore()
     try:
+        from pymongo import MongoClient
         from motor.motor_asyncio import AsyncIOMotorClient
+
+        # Motor's client is lazy and won't resolve SRV/connect on init; probe
+        # once synchronously so an unreachable URI falls back immediately.
+        probe = MongoClient(MONGODB_URI, serverSelectionTimeoutMS=2000)
+        try:
+            probe.admin.command("ping")
+        finally:
+            probe.close()
+
         client = AsyncIOMotorClient(MONGODB_URI, serverSelectionTimeoutMS=5000)
         print(f"[history] MongoDB store: {MONGODB_DB}.{MONGODB_COLLECTION}")
         return MongoStore(client)
@@ -239,6 +249,7 @@ def _make_store():
         # Configured but unusable. Falling back keeps debates running; failing
         # here would take down the thing the archive exists to record.
         logger.warning(f"MongoDB unavailable ({type(e).__name__}: {e}) — using the file store")
+        print(f"[history] MongoDB unavailable ({type(e).__name__}) — falling back to file store")
         return FileStore()
 
 
@@ -247,6 +258,24 @@ _store = _make_store()
 
 def store_name() -> str:
     return _store.name
+
+
+async def _with_store(op_name: str, fn, default):
+    """Run an async store operation, falling back to FileStore if Mongo fails."""
+    global _store
+    try:
+        return await fn(_store)
+    except Exception as e:
+        if isinstance(_store, MongoStore):
+            logger.warning(f"MongoDB {op_name} failed ({type(e).__name__}: {e}) — switching to file store")
+            _store = FileStore()
+            try:
+                return await fn(_store)
+            except Exception as e2:
+                logger.warning(f"{op_name} failed on file store: {type(e2).__name__}: {e2}")
+                return default
+        logger.warning(f"{op_name} failed: {type(e).__name__}: {e}")
+        return default
 
 
 # ── Public API ───────────────────────────────────────────────────────────────
@@ -267,24 +296,24 @@ async def save_debate(record: dict, index_turns: bool = False) -> str | None:
     indexing feeds cross-debate retrieval, which nothing queries yet, so it runs
     once at the end rather than on every snapshot.
     """
-    try:
-        record.setdefault("id", new_debate_id())
-        record.setdefault("created_at", datetime.now(timezone.utc).isoformat())
-        await _store.save(record)
+    record.setdefault("id", new_debate_id())
+    record.setdefault("created_at", datetime.now(timezone.utc).isoformat())
+
+    async def _save(store):
+        await store.save(record)
         if index_turns:
             await _index_turns(record)
         return record["id"]
-    except Exception as e:
-        logger.warning(f"failed to save debate: {type(e).__name__}: {e}")
-        return None
+
+    return await _with_store("save", _save, None)
 
 
 async def list_debates(limit: int = 50, offset: int = 0) -> dict:
-    try:
-        return await _store.list_page(limit, offset)
-    except Exception as e:
-        logger.warning(f"list failed: {type(e).__name__}: {e}")
-        return {"total": 0, "debates": []}
+    return await _with_store(
+        "list",
+        lambda store: store.list_page(limit, offset),
+        {"total": 0, "debates": []},
+    )
 
 
 async def get_debate(debate_id: str) -> dict | None:
@@ -292,30 +321,18 @@ async def get_debate(debate_id: str) -> dict | None:
     # builds a path from it.
     if not debate_id or "/" in debate_id or "\\" in debate_id or ".." in debate_id:
         return None
-    try:
-        return await _store.get(debate_id)
-    except Exception as e:
-        logger.warning(f"get failed: {type(e).__name__}: {e}")
-        return None
+    return await _with_store("get", lambda store: store.get(debate_id), None)
 
 
 async def judge_logs(limit: int = 100) -> list[dict]:
     """Per-round audit trail across debates, newest first."""
-    try:
-        return await _store.logs(limit)
-    except Exception as e:
-        logger.warning(f"logs failed: {type(e).__name__}: {e}")
-        return []
+    return await _with_store("logs", lambda store: store.logs(limit), [])
 
 
 async def delete_debate(debate_id: str) -> bool:
     if not debate_id or "/" in debate_id or "\\" in debate_id or ".." in debate_id:
         return False
-    try:
-        return await _store.delete(debate_id)
-    except Exception as e:
-        logger.warning(f"delete failed: {type(e).__name__}: {e}")
-        return False
+    return await _with_store("delete", lambda store: store.delete(debate_id), False)
 
 
 async def _index_turns(record: dict) -> None:
