@@ -99,6 +99,9 @@ def _verdict_summary(v: ClaimVerdict) -> dict:
         "claim": v.claim,
         "label": v.label,
         "confidence": round(v.confidence, 2),
+        "verification_method": v.verification_method,
+        "source_url": v.source_url,
+        "excerpt": v.excerpt,
     }
 
 

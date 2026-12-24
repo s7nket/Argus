@@ -1,13 +1,6 @@
-import os
-from dotenv import load_dotenv
-from groq import AsyncGroq
-
 from config import debater_model
-from llm_retry import groq_call
-
-load_dotenv()
-
-client = AsyncGroq(api_key=os.getenv("GROQ_API_KEY"), timeout=20.0)
+from agents.debater_client import debater_client_for
+from agents.debater_utils import generate_debater_turn
 
 
 def _pro_rebuttal_prompt(pro_side: str, con_side: str, syn_side: str | None = None) -> str:
@@ -23,7 +16,7 @@ YOUR OPPONENTS ARGUE:
 PERSONA: Confident, evidence-driven advocate. You build on your opening — you don't restart.
 
 RULES:
-- Always argue for YOUR STANCE. Never concede.
+- Always support and defend YOUR STANCE (supporting the original motion). Never concede or adopt CON's position.
 - You are mid-round. The full exchange so far is given to you. Counter the opponents' statements directly.
 - Escalate precision each sub-round, not volume. Sharpen the reasoning; do not simply assert harder.
 - No new arguments: do not introduce claims, examples, statistics or lines of reasoning that were not
@@ -55,7 +48,7 @@ YOUR OPPONENTS ARGUE:
 PERSONA: Sharp, analytical skeptic. You dismantle your opponents' reasoning surgically — but exposing their flaws does not by itself establish your own stance.
 
 RULES:
-- Always argue for YOUR STANCE. Never concede.
+- Always oppose the affirmative motion and defend YOUR STANCE. Never concede or adopt PRO's position.
 - You are mid-round. The full exchange so far is given to you. Counter the opponents' statements directly.
 - Escalate precision each sub-round, not volume. Sharpen the reasoning; do not simply assert harder.
 - Name a logical fallacy ONLY when the label genuinely fits, and quote the words it applies to.
@@ -89,7 +82,7 @@ YOUR OPPONENTS ARGUE:
 PERSONA: Pragmatic, dialectical systems debater. You demonstrate that AGENT-01 and AGENT-02 are trapped in an unproductive binary conflict, and show how your third perspective resolves the core contradictions.
 
 RULES:
-- Always argue for YOUR STANCE. Never concede.
+- Always maintain a balanced, third-way synthesis defending YOUR STANCE. Never concede or collapse into pure PRO or pure CON.
 - Directly critique both AGENT-01 and AGENT-02's most recent counter-arguments.
 - Escalate precision each sub-round, not volume. Sharpen the synthesis; do not simply assert harder.
 - No new arguments: only rebut, clarify, and reinforce material already raised in this round.
@@ -202,16 +195,21 @@ async def generate_pro_rebuttal(
     )
 
     model_name = debater_model("pro")
-    response = await groq_call(client.chat.completions.create,
+    text = await generate_debater_turn(
+        client=debater_client_for("pro"),
         model=model_name,
         messages=[
             {"role": "system", "content": _pro_rebuttal_prompt(pro_side, con_side, syn_side)},
-            {"role": "user",   "content": user_content}
+            {"role": "user",   "content": user_content},
         ],
-        max_tokens=150,
+        role="pro",
+        stance=pro_side,
+        opponent_stance=con_side,
+        other_stances=[syn_side] if syn_side else None,
+        max_tokens=200,
         temperature=0.85,
     )
-    return response.choices[0].message.content, model_name
+    return text, model_name
 
 
 async def generate_con_rebuttal(
@@ -236,16 +234,21 @@ async def generate_con_rebuttal(
     )
 
     model_name = debater_model("con")
-    response = await groq_call(client.chat.completions.create,
+    text = await generate_debater_turn(
+        client=debater_client_for("con"),
         model=model_name,
         messages=[
             {"role": "system", "content": _con_rebuttal_prompt(pro_side, con_side, syn_side)},
-            {"role": "user",   "content": user_content}
+            {"role": "user",   "content": user_content},
         ],
-        max_tokens=150,
+        role="con",
+        stance=con_side,
+        opponent_stance=pro_side,
+        other_stances=[syn_side] if syn_side else None,
+        max_tokens=200,
         temperature=0.85,
     )
-    return response.choices[0].message.content, model_name
+    return text, model_name
 
 
 async def generate_syn_rebuttal(
@@ -271,13 +274,16 @@ async def generate_syn_rebuttal(
     )
 
     model_name = debater_model("syn")
-    response = await groq_call(client.chat.completions.create,
+    text = await generate_debater_turn(
+        client=debater_client_for("syn"),
         model=model_name,
         messages=[
             {"role": "system", "content": _syn_rebuttal_prompt(pro_side, con_side, syn_side)},
-            {"role": "user",   "content": user_content}
+            {"role": "user",   "content": user_content},
         ],
-        max_tokens=150,
+        role="syn",
+        stance=syn_side,
+        max_tokens=200,
         temperature=0.85,
     )
-    return response.choices[0].message.content, model_name
+    return text, model_name

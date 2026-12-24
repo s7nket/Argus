@@ -42,7 +42,7 @@ else:
     key = os.getenv("JUDGE_GROQ_API_KEY") or os.getenv("GROQ_API_KEY")
     if not key:
         raise ValueError("Set GEMINI_API_KEY or GROQ_API_KEY in backend/.env")
-    judge_client = AsyncGroq(api_key=key, timeout=45.0)
+    judge_client = AsyncGroq(api_key=key, timeout=45.0, max_retries=0)
     print(f"[judge] Groq fallback -> {JUDGE_MODEL}")
 
 groq_client = judge_client
@@ -85,6 +85,7 @@ Rules:
 - The winner, the totals, the per-round winners and the strongest round are ALREADY DECIDED and given to
   you in the user message. Describe them. Do not compute, re-score, or contradict them.
 - Never justify a score using a debater's own description of their own case. Cite what they actually cited.
+- NEVER describe UNVERIFIED (NEI) or REFUTED claims as proven, verified, or established facts, and NEVER cite an unverified (NEI) claim as the decisive winning factor.
 - If the outcome given to you is a TIE, say so plainly instead of naming a winner."""
 
 
@@ -115,6 +116,7 @@ MERGE DUPLICATES. One entry per distinct factual claim.
 - A debater describing their own case as "evidence-based", "empirical", "data-driven" or "nuanced"
   is NOT evidence. Ignore all self-description entirely.
 - Gesturing at evidence without naming it is NOT evidence. It is an unsupported claim.
+- RELEVANCE FILTER: Only extract evidence that directly addresses the Resolution being debated. Ignore off-topic analogies or unrelated trivia (such as biology/cloning trivia like Dolly the sheep in an AI debate).
 - If a debater cited nothing verifiable, return an empty list. Empty lists are common and correct.
 
 STEP 2 — LIST UNSUPPORTED CLAIMS: statements presented as established fact with nothing behind them,
@@ -319,42 +321,85 @@ def _normalise_claim(text: str) -> str:
     return " ".join(re.sub(r"[^a-z0-9\s]", " ", str(text).lower()).split())
 
 
+_CLAIM_STOPWORDS = {
+    "the", "a", "an", "and", "or", "but", "of", "to", "in", "on", "at", "for", "with",
+    "is", "was", "are", "were", "be", "been", "that", "this", "it", "as", "by", "from",
+}
+
+
+def _claim_tokens(text: str) -> set[str]:
+    return {
+        w for w in re.findall(r"[a-z0-9]+", str(text).lower())
+        if w not in _CLAIM_STOPWORDS and len(w) > 2
+    }
+
+
+def _claims_similar(norm_a: str, toks_a: set[str], norm_b: str, toks_b: set[str]) -> bool:
+    if f" {norm_a} " in f" {norm_b} ":
+        return True
+    if len(toks_a) >= 3 and len(toks_b) >= 3:
+        inter = len(toks_a & toks_b)
+        jaccard = inter / len(toks_a | toks_b)
+        overlap = inter / min(len(toks_a), len(toks_b))
+        if jaccard >= 0.60 or (min(len(toks_a), len(toks_b)) >= 4 and overlap >= 0.70):
+            return True
+    return False
+
+
 def _dedup_claims(items: list) -> list:
     """
     Collapse restatements of the same claim into the longest phrasing.
-
-    Exact-match dedup was enough while extraction emitted bare spans, but it is
-    not once the extractor emits full sentences: the two blind passes word the
-    same claim slightly differently, and a short fragment is frequently a
-    substring of a fuller statement of the same fact ("Thermopylae" inside
-    "Sparta resisted Persia at Thermopylae in 480 BCE"). Both used to survive and
-    count twice, inflating the denominator that coverage and precision divide by.
-
-    Keeping the longest form is deliberate — it is the most checkable, which is
-    what the verification channel needs.
-
-    Longest-first is what makes this order-independent: a single greedy pass in
-    input order can absorb one fragment and then stop, leaving a second fragment
-    of the same claim alive.
-
-    Containment is tested on space-padded text so matches land on word
-    boundaries — a raw substring test merges "art" into "Sparta".
+    Handles both substring containment and reordered paraphrases via token overlap.
     """
     indexed = []
     for i, item in enumerate(items):
         norm = _normalise_claim(item)
         if norm:
-            indexed.append((i, norm, item))
+            indexed.append((i, norm, _claim_tokens(norm), item))
 
-    kept: list[tuple[int, str, Any]] = []
+    kept: list[tuple[int, str, set[str], Any]] = []
     for entry in sorted(indexed, key=lambda t: len(t[1]), reverse=True):
-        _, norm, _item = entry
-        if not any(f" {norm} " in f" {k} " for _, k, _ in kept):
+        _, norm, toks, _item = entry
+        if not any(_claims_similar(norm, toks, k_norm, k_toks) for _, k_norm, k_toks, _ in kept):
             kept.append(entry)
 
     # Restore the transcript order the extractor emitted; sorting was only a
     # device for deciding which phrasing survives.
-    return [item for _, _, item in sorted(kept, key=lambda t: t[0])]
+    return [item for _, _, _, item in sorted(kept, key=lambda t: t[0])]
+
+
+def _filter_novel_evidence(cited: list, prior_texts: list[str] | None) -> tuple[list, list]:
+    """
+    Separate citations that are new this round from citations already raised by
+    the same debater in earlier rounds, preventing duplicate evidence from
+    inflating scores across rounds.
+    """
+    if not cited or not prior_texts:
+        return list(cited), []
+
+    prior_sentences: list[tuple[str, set[str]]] = []
+    for text in prior_texts:
+        for sent in re.split(r"[.!?]+", str(text or "")):
+            norm = _normalise_claim(sent)
+            toks = _claim_tokens(norm)
+            if len(toks) >= 3:
+                prior_sentences.append((norm, toks))
+
+    if not prior_sentences:
+        return list(cited), []
+
+    novel, duplicates = [], []
+    for item in cited:
+        norm = _normalise_claim(item)
+        toks = _claim_tokens(norm)
+        if len(toks) >= 3 and any(
+            (len(toks & p_toks) / len(toks)) >= 0.75 or f" {norm} " in f" {p_norm} "
+            for p_norm, p_toks in prior_sentences
+        ):
+            duplicates.append(item)
+        else:
+            novel.append(item)
+    return novel, duplicates
 
 
 def _is_real_fallacy_claim(f) -> bool:
@@ -495,6 +540,9 @@ async def _get_ft_round_scores(topic: str, exchange_text: str) -> dict | None:
     original handler printed a bare "failed:" and hid the fact that every call
     was timing out rather than erroring.
     """
+    if not config.FT_JUDGE_ENABLED:
+        return None
+
     attempts = max(1, config.FT_MAX_ATTEMPTS)
     started = time.monotonic()
 
@@ -568,7 +616,7 @@ async def _get_explanation(topic: str, exchange_text: str, scores: dict) -> str:
                 f"Explain in 1-2 sentences why these scores make sense."
             )},
         ],
-        max_tokens=150,
+        max_tokens=250,
         temperature=0.3,
     )
     return response.choices[0].message.content.strip()
@@ -614,6 +662,164 @@ def _total(scores: dict, penalty: float) -> float:
     return round(max(0.0, min(10.0, base - penalty)), 1)
 
 
+def _topic_tokens(topic: str) -> set[str]:
+    words = re.findall(r"[a-z0-9]+", str(topic or "").lower())
+    return {w for w in words if w not in _CLAIM_STOPWORDS and (len(w) > 2 or w in ("ai", "eu", "uk", "us", "un"))}
+
+
+def _filter_topic_relevant_grounding(topic: str, grounding: dict | None) -> dict | None:
+    """
+    Drop off-topic citations (e.g. 'Dolly the sheep' in an AI labelling debate)
+    when neither the claim nor any retrieved passage shares a topic token.
+    """
+    if not grounding or not topic:
+        return grounding
+    t_toks = _topic_tokens(topic)
+    if len(t_toks) < 2:
+        return grounding
+
+    verdicts = grounding.get("verdicts") or []
+    if not verdicts:
+        return grounding
+
+    kept = []
+    dropped = 0
+    for v in verdicts:
+        blob = " ".join(
+            [str(v.get("claim", ""))]
+            + [str(e.get("text", "")) for e in (v.get("evidence") or []) if isinstance(e, dict)]
+        ).lower()
+        b_toks = set(re.findall(r"[a-z0-9]+", blob))
+        if b_toks & t_toks:
+            kept.append(v)
+        else:
+            dropped += 1
+
+    if dropped == 0:
+        return grounding
+
+    n = len(kept)
+    if n == 0:
+        return {
+            "claims_checked": 0,
+            "supported": 0,
+            "refuted": 0,
+            "nei": 0,
+            "coverage": 0.0,
+            "precision": None,
+            "evidence_cap": NO_EVIDENCE_CAP,
+            "fabrication_penalty": 0.0,
+            "verification_sources": grounding.get("verification_sources", ["Local"]),
+            "web_quota_exhausted": bool(grounding.get("web_quota_exhausted", False)),
+            "verdicts": [],
+        }
+
+    supported = sum(1 for v in kept if v.get("label") == "SUPPORTED")
+    refuted = sum(1 for v in kept if v.get("label") == "REFUTED")
+    adjudicable = supported + refuted
+    cap = round(config.GROUNDING_FLOOR + (10.0 - config.GROUNDING_FLOOR) * (supported / n), 1)
+    return {
+        "claims_checked": n,
+        "supported": supported,
+        "refuted": refuted,
+        "nei": n - adjudicable,
+        "coverage": round(adjudicable / n, 2),
+        "precision": round(supported / adjudicable, 2) if adjudicable > 0 else 0.0,
+        "evidence_cap": cap,
+        "fabrication_penalty": round(min(config.FABRICATION_MAX_PENALTY, refuted * config.FABRICATION_WEIGHT), 1),
+        "verification_sources": sorted({v.get("verification_method") or "Local" for v in kept}),
+        "web_quota_exhausted": bool(grounding.get("web_quota_exhausted", False)),
+        "verdicts": kept,
+    }
+
+
+def _merge_fact_check_grounding(
+    grounding: dict | None,
+    side: str,
+    fact_checks: list[dict] | None,
+) -> dict | None:
+    """
+    Preserve SUPPORTED/REFUTED verdicts (especially AI Web Verification) that
+    sub-round fact_checks already established for this side so they are not lost
+    if judge_round re-extraction phrases a claim differently or hits a later 429.
+    """
+    if not fact_checks:
+        return grounding
+
+    fc_resolved: list[dict] = []
+    for fc in fact_checks:
+        side_data = (fc or {}).get(side) or {}
+        for v in side_data.get("verdicts") or []:
+            if v.get("label") in ("SUPPORTED", "REFUTED"):
+                fc_resolved.append(v)
+
+    if not fc_resolved:
+        return grounding
+
+    existing_verdicts = list((grounding or {}).get("verdicts") or [])
+    merged: list[dict] = list(existing_verdicts)
+
+    for fv in fc_resolved:
+        f_claim = str(fv.get("claim", ""))
+        f_norm = _normalise_claim(f_claim)
+        f_toks = _claim_tokens(f_norm)
+        if not f_norm:
+            continue
+
+        matched_idx = None
+        for idx, ev in enumerate(merged):
+            e_norm = _normalise_claim(ev.get("claim", ""))
+            e_toks = _claim_tokens(e_norm)
+            if _claims_similar(f_norm, f_toks, e_norm, e_toks):
+                matched_idx = idx
+                break
+
+        fv_entry = {
+            "claim": f_claim,
+            "label": fv.get("label", "NEI"),
+            "confidence": float(fv.get("confidence", 0.0) or 0.0),
+            "verification_method": fv.get("verification_method", "Local"),
+            "source_url": fv.get("source_url", ""),
+            "excerpt": fv.get("excerpt", ""),
+            "evidence": (
+                [{"text": fv.get("excerpt", ""), "source": fv.get("source_url", "")}]
+                if fv.get("excerpt") else []
+            ),
+        }
+
+        if matched_idx is not None:
+            if merged[matched_idx].get("label") == "NEI":
+                merged[matched_idx] = fv_entry
+        else:
+            merged.append(fv_entry)
+
+    n = len(merged)
+    if n == 0:
+        return grounding
+
+    supported = sum(1 for v in merged if v.get("label") == "SUPPORTED")
+    refuted = sum(1 for v in merged if v.get("label") == "REFUTED")
+    adjudicable = supported + refuted
+    verified_ratio = supported / n
+    precision = (supported / adjudicable) if adjudicable > 0 else 0.0
+    cap = round(config.GROUNDING_FLOOR + (10.0 - config.GROUNDING_FLOOR) * verified_ratio, 1)
+    sources = sorted({v.get("verification_method") or "Local" for v in merged})
+
+    return {
+        "claims_checked": n,
+        "supported": supported,
+        "refuted": refuted,
+        "nei": n - adjudicable,
+        "coverage": round(adjudicable / n, 2),
+        "precision": round(precision, 2) if adjudicable > 0 else 0.0,
+        "evidence_cap": cap,
+        "fabrication_penalty": round(min(config.FABRICATION_MAX_PENALTY, refuted * config.FABRICATION_WEIGHT), 1),
+        "verification_sources": sources,
+        "web_quota_exhausted": bool((grounding or {}).get("web_quota_exhausted", False)),
+        "verdicts": merged,
+    }
+
+
 async def judge_round(
     topic: str,
     round_num: int,
@@ -621,6 +827,7 @@ async def judge_round(
     prior_pro_texts: list[str] | None = None,
     prior_con_texts: list[str] | None = None,
     prior_syn_texts: list[str] | None = None,
+    fact_checks: list[dict] | None = None,
 ) -> dict:
     """
     Scores a round blind, twice, with debater labels rotated, and averages —
@@ -633,7 +840,7 @@ async def judge_round(
 
     # Blind passes and FT probe (FT is trained for 2-agent; 3-agent uses 3-way blind rotation)
     scoring = [_score_blind_once(topic, exchange, swap=(i == 1)) for i in range(BLIND_PASSES)]
-    if has_syn:
+    if has_syn or not config.FT_JUDGE_ENABLED:
         raw_passes = await asyncio.gather(*scoring, return_exceptions=True)
         ft = None
     else:
@@ -666,6 +873,12 @@ async def judge_round(
     con_evidence = _dedup_claims(merged("con_evidence_cited"))
     syn_evidence = _dedup_claims(merged("syn_evidence_cited")) if has_syn else []
 
+    pro_novel_evidence, pro_dup_evidence = _filter_novel_evidence(pro_evidence, prior_pro_texts)
+    con_novel_evidence, con_dup_evidence = _filter_novel_evidence(con_evidence, prior_con_texts)
+    syn_novel_evidence, syn_dup_evidence = (
+        _filter_novel_evidence(syn_evidence, prior_syn_texts) if has_syn else ([], [])
+    )
+
     ft_used = isinstance(ft, dict) and ft is not None
     ft_totals = None
     if not has_syn and ft_used and "pro_total" in ft and "con_total" in ft:
@@ -674,19 +887,24 @@ async def judge_round(
         except (TypeError, ValueError):
             ft_totals = None
 
-    _apply_evidence_cap(pro_scores, pro_evidence)
-    _apply_evidence_cap(con_scores, con_evidence)
+    _apply_evidence_cap(pro_scores, pro_novel_evidence)
+    _apply_evidence_cap(con_scores, con_novel_evidence)
     if has_syn:
-        _apply_evidence_cap(syn_scores, syn_evidence)
+        _apply_evidence_cap(syn_scores, syn_novel_evidence)
 
     # Retrieval-grounded verification. Runs concurrently for all debaters.
-    grounding_coros = [_ground_side(pro_evidence), _ground_side(con_evidence)]
+    grounding_coros = [_ground_side(pro_novel_evidence), _ground_side(con_novel_evidence)]
     if has_syn:
-        grounding_coros.append(_ground_side(syn_evidence))
+        grounding_coros.append(_ground_side(syn_novel_evidence))
     grounding_results = await asyncio.gather(*grounding_coros, return_exceptions=True)
     pro_grounding = grounding_results[0] if isinstance(grounding_results[0], dict) else None
     con_grounding = grounding_results[1] if isinstance(grounding_results[1], dict) else None
     syn_grounding = grounding_results[2] if (has_syn and len(grounding_results) > 2 and isinstance(grounding_results[2], dict)) else None
+
+    pro_grounding = _filter_topic_relevant_grounding(topic, _merge_fact_check_grounding(pro_grounding, "pro", fact_checks))
+    con_grounding = _filter_topic_relevant_grounding(topic, _merge_fact_check_grounding(con_grounding, "con", fact_checks))
+    if has_syn:
+        syn_grounding = _filter_topic_relevant_grounding(topic, _merge_fact_check_grounding(syn_grounding, "syn", fact_checks))
 
     _apply_grounding(pro_scores, pro_grounding)
     _apply_grounding(con_scores, con_grounding)
@@ -735,6 +953,15 @@ async def judge_round(
     if has_syn:
         final_scores["syn"] = syn_scores["total"]
 
+    grounding_sources: list[str] = []
+    for g in (pro_grounding, con_grounding, syn_grounding):
+        if isinstance(g, dict):
+            for src in g.get("verification_sources", []) or []:
+                if src not in grounding_sources:
+                    grounding_sources.append(src)
+    if not grounding_sources:
+        grounding_sources = ["Local"]
+
     return {
         "pro_scores":            pro_scores,
         "con_scores":            con_scores,
@@ -747,9 +974,12 @@ async def judge_round(
         "final_score_out_of_10": final_scores,
         # Audit trail — why the scores are what they are.
         "audit": {
-            "pro_evidence_cited":      pro_evidence,
-            "con_evidence_cited":      con_evidence,
-            "syn_evidence_cited":      syn_evidence if has_syn else [],
+            "pro_evidence_cited":      pro_novel_evidence,
+            "con_evidence_cited":      con_novel_evidence,
+            "syn_evidence_cited":      syn_novel_evidence if has_syn else [],
+            "pro_duplicate_evidence":  pro_dup_evidence,
+            "con_duplicate_evidence":  con_dup_evidence,
+            "syn_duplicate_evidence":  syn_dup_evidence if has_syn else [],
             "pro_unsupported_claims":  merged("pro_unsupported_claims"),
             "con_unsupported_claims":  merged("con_unsupported_claims"),
             "syn_unsupported_claims":  merged("syn_unsupported_claims") if has_syn else [],
@@ -764,6 +994,11 @@ async def judge_round(
             "con_grounding":           con_grounding,
             "syn_grounding":           syn_grounding if has_syn else None,
             "verification_backend":    config.NLI_BACKEND if config.VERIFICATION_ENABLED else "disabled",
+            "verification_sources":    grounding_sources,
+            "web_quota_exhausted":     any(
+                isinstance(g, dict) and g.get("web_quota_exhausted")
+                for g in (pro_grounding, con_grounding, syn_grounding)
+            ),
             "scorer":                  "kaggle-ft (audited)" if ft_used and not has_syn else "groq-blind-swap",
             "blind_passes":            len(passes),
             "label_disagreement":      round(abs(
@@ -814,12 +1049,16 @@ def _verdict_receipts(all_rounds: list[dict]) -> dict:
     def verification(side: str) -> dict:
         supported = refuted = nei = 0
         checked = 0
+        sources: list[str] = []
         for r in all_rounds:
             g = (r.get("audit") or {}).get(f"{side}_grounding") or {}
             supported += g.get("supported", 0)
             refuted += g.get("refuted", 0)
             nei += g.get("nei", 0)
             checked += g.get("claims_checked", 0)
+            for s in (g.get("verification_sources") or []):
+                if s not in sources:
+                    sources.append(s)
         adjudicable = supported + refuted
         return {
             "claims_checked": checked,
@@ -828,6 +1067,7 @@ def _verdict_receipts(all_rounds: list[dict]) -> dict:
             "nei": nei,
             "coverage": round(adjudicable / checked, 2) if checked else None,
             "precision": round(supported / adjudicable, 2) if adjudicable else None,
+            "verification_sources": sources or ["Local"],
         }
 
     def cited(side: str) -> list[str]:
@@ -962,6 +1202,17 @@ async def judge_final_verdict(
         line = f"R{i+1} evidence cited — PRO: {a.get('pro_evidence_cited') or 'NONE'} | CON: {a.get('con_evidence_cited') or 'NONE'}"
         if has_syn:
             line += f" | SYN: {a.get('syn_evidence_cited') or 'NONE'}"
+        for side_lbl in (("pro", "con", "syn") if has_syn else ("pro", "con")):
+            g = a.get(f"{side_lbl}_grounding") or {}
+            verdicts_g = g.get("verdicts") or []
+            sup_c = [v.get("claim") for v in verdicts_g if v.get("label") == "SUPPORTED"]
+            nei_c = [v.get("claim") for v in verdicts_g if v.get("label") == "NEI"]
+            ref_c = [v.get("claim") for v in verdicts_g if v.get("label") == "REFUTED"]
+            if verdicts_g:
+                line += (
+                    f"\n  R{i+1} {side_lbl.upper()} verification: "
+                    f"SUPPORTED={sup_c or 'NONE'} | UNVERIFIED(NEI)={nei_c or 'NONE'} | REFUTED={ref_c or 'NONE'}"
+                )
         audit_lines.append(line)
     audit_block = "\n".join(audit_lines)
 
@@ -1073,7 +1324,7 @@ async def judge_final_verdict(
         accuracy_dict["syn"] = round((syn_total / max_possible) * 100, 1) if max_possible else 0.0
     result["accuracy"] = accuracy_dict
     result["winner"]["strongest_round"] = strongest_round
-    result["confidence"] = _verdict_confidence(pro_total, con_total)
+    result["confidence"] = _verdict_confidence(best_total, second_total)
     result["receipts"] = _verdict_receipts(all_rounds)
 
     # Per-round winners and margins come from the scores, never from the model.
@@ -1083,11 +1334,19 @@ async def judge_final_verdict(
         swing_val = _as_text(model_rounds.get(i + 1, {}).get("swing"))
         if not swing_val or swing_val.strip() in ("...", ".", "…", "-"):
             swing_val = _as_text(r.get("reasoning"))
+        round_totals = [_safe_total(r, "pro"), _safe_total(r, "con")]
+        if has_syn:
+            round_totals.append(_safe_total(r, "syn"))
+        round_totals.sort(reverse=True)
+        swing_text = (swing_val or "Round decided on argumentation and evidence.").strip()
+        if len(swing_text) > 240:
+            cut = swing_text[:240].rsplit(" ", 1)[0].rstrip(",;:")
+            swing_text = cut + ("." if cut and cut[-1] not in ".!?" else "")
         result["rounds"].append({
             "r": i + 1,
             "winner": r.get("round_winner") or "tie",
-            "margin": round(abs(_safe_total(r, "pro") - _safe_total(r, "con")), 1),
-            "swing": (swing_val or "Round decided on argumentation and evidence.")[:120],
+            "margin": round(round_totals[0] - round_totals[1], 1),
+            "swing": swing_text,
         })
 
     # Surface only fallacy accusations the judge confirmed were misapplied.

@@ -2,13 +2,13 @@ import os
 from dotenv import load_dotenv
 
 from config import debater_model
-from llm_retry import groq_call
-from agents.debater_client import debater_client, DEBATER_PROVIDER
+from agents.debater_client import debater_client_for, DEBATER_PROVIDER
+from agents.debater_utils import generate_debater_turn
 
 _here = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(os.path.dirname(_here), ".env"), override=True)
 
-client = debater_client
+client = debater_client_for("pro")
 
 
 def _system_prompt(pro_side: str, con_side: str) -> str:
@@ -28,7 +28,7 @@ YOUR OPPONENT ARGUES:
 PERSONA: You are a confident, evidence-driven advocate. You build compelling cases using logic, real-world examples, and data — you don't just assert, you prove.
 
 RULES (OPENING phase only — sub-round 1):
-- Always argue for YOUR STANCE as written above. Never concede. Never shift your core position.
+- Always support and affirm YOUR STANCE (supporting the original motion) as written above. Never concede, hedge toward CON, or argue against your assigned position.
 - Your case must address the comparison directly. Showing your opponent's option is flawed does NOT
   establish yours — you must make the positive case for your own side.
 - Each round introduce a fresh angle — do not repeat previous arguments verbatim. Repeating a
@@ -40,7 +40,7 @@ RULES (OPENING phase only — sub-round 1):
   scored as a false claim and costs you the round.
 - Do NOT mention you are an AI. Argue as a confident human debater.
 - Do NOT use bullet points or lists. Write in flowing prose only.
-- Opening length: your entire response MUST stay within 80–120 words (inclusive)."""
+- Opening length: your entire response MUST stay within 80–100 words (inclusive). Do not exceed 100 words."""
 
 
 OPENING_FORMAT_R1 = (
@@ -88,13 +88,17 @@ async def generate_pro_argument(
     )
 
     model_name = debater_model("pro")
-    response = await groq_call(client.chat.completions.create,
+    text = await generate_debater_turn(
+        client=client,
         model=model_name,
         messages=[
             {"role": "system", "content": _system_prompt(pro_side, con_side)},
-            {"role": "user",   "content": user_content}
+            {"role": "user",   "content": user_content},
         ],
-        max_tokens=180,
+        role="pro",
+        stance=pro_side,
+        opponent_stance=con_side,
+        max_tokens=220,
         temperature=0.8,
     )
-    return response.choices[0].message.content, model_name
+    return text, model_name

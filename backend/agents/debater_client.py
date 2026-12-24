@@ -68,3 +68,23 @@ def _make_client():
 
 
 debater_client = _make_client()
+
+_SIDE_CLIENTS = {}
+
+
+def debater_client_for(side: str):
+    """Return a per-side AsyncGroq client when Groq per-side keys are configured."""
+    if DEBATER_PROVIDER != "groq":
+        return debater_client
+    key_map = {
+        "pro": os.getenv("PRO_GROQ_API_KEY") or _GROQ_KEY,
+        "con": os.getenv("CON_GROQ_API_KEY") or os.getenv("GROQ_API_KEY_2") or _GROQ_KEY,
+        "syn": os.getenv("SYN_GROQ_API_KEY") or os.getenv("GROQ_API_KEY_3") or _GROQ_KEY,
+    }
+    key = key_map.get(side, _GROQ_KEY)
+    if not key or key == _GROQ_KEY:
+        return debater_client
+    if side not in _SIDE_CLIENTS:
+        from groq import AsyncGroq
+        _SIDE_CLIENTS[side] = AsyncGroq(api_key=key, timeout=20.0)
+    return _SIDE_CLIENTS[side]

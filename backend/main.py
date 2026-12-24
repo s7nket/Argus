@@ -203,9 +203,10 @@ async def judge_health():
     If Kaggle FT is offline, gracefully reports online under Groq fallback mode.
     """
     load_dotenv(override=True)
+    ft_enabled = os.getenv("FT_JUDGE_ENABLED", "0") in ("1", "true", "True")
     ft_url = os.getenv("FT_JUDGE_URL", "http://127.0.0.1:8002")
 
-    ft_online = await _is_ft_judge_online(ft_url, attempts=1)
+    ft_online = await _is_ft_judge_online(ft_url, attempts=1) if ft_enabled else False
     has_groq = bool(os.getenv("JUDGE_GROQ_API_KEY") or os.getenv("GROQ_API_KEY"))
     judge_online = ft_online or has_groq
 
@@ -214,13 +215,17 @@ async def judge_health():
         "mode": "kaggle_ft" if ft_online else ("groq_fallback" if has_groq else "offline"),
         "ft_online": ft_online,
         "groq_fallback": has_groq,
-        "model": "ArguScore-4B (FT)" if ft_online else "openai/gpt-oss-120b (Groq)",
+        "model": "ArguScore-4B (FT)" if ft_online else f"{os.getenv('JUDGE_GROQ_MODEL', 'openai/gpt-oss-120b')} (Groq)",
         "scorer": "Kaggle Fine-Tuned" if ft_online else "Groq Fallback",
         "url": ft_url,
     }
     if not ft_online:
         if has_groq:
-            result["note"] = "Kaggle FT offline — routing judge to Groq fallback"
+            result["note"] = (
+                "FT judge disabled — routing judge to Groq"
+                if not ft_enabled
+                else "Kaggle FT offline — routing judge to Groq fallback"
+            )
         else:
             result["note"] = "Neither Kaggle FT nor Groq API keys are available"
     return result

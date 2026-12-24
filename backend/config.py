@@ -128,6 +128,9 @@ FT_JUDGE_TIMEOUT = float(os.getenv("FT_JUDGE_TIMEOUT", "45.0"))
 # to losing the FT scorer — which is the whole hybrid-judge contribution.
 FT_MAX_ATTEMPTS = int(os.getenv("FT_MAX_ATTEMPTS", "3"))
 FT_RETRY_DELAY = float(os.getenv("FT_RETRY_DELAY", "2.0"))
+# Disabled by default so Groq is used even when FT_JUDGE_URL is set in .env.
+# Set FT_JUDGE_ENABLED=1 to route 2-agent round scoring to FT_JUDGE_URL.
+FT_JUDGE_ENABLED = os.getenv("FT_JUDGE_ENABLED", "0") in ("1", "true", "True")
 
 
 # ── Retrieval-grounded verification ──────────────────────────────────────────
@@ -180,4 +183,10 @@ CONFIRM_REFUTATIONS = os.getenv("CONFIRM_REFUTATIONS", "1") not in ("0", "false"
 # is worse than omitting one, so this bites on top of the ceiling.
 FABRICATION_WEIGHT = float(os.getenv("FABRICATION_WEIGHT", "1.0"))
 FABRICATION_MAX_PENALTY = float(os.getenv("FABRICATION_MAX_PENALTY", "3.0"))
+
+# ── Hybrid Web Verification Fallback (when local ChromaDB + NLI returns NEI) ─
+WEB_VERIFY_ENABLED = os.getenv("WEB_VERIFY_ENABLED", "1") not in ("0", "false", "False")
+WEB_VERIFY_MODEL = os.getenv("WEB_VERIFY_MODEL", "openai/gpt-oss-120b")
+WEB_VERIFY_TIMEOUT = float(os.getenv("WEB_VERIFY_TIMEOUT", "25.0"))
+WEB_VERIFY_MAX_CONCURRENCY = int(os.getenv("WEB_VERIFY_MAX_CONCURRENCY", "1"))
 

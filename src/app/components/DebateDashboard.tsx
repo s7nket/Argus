@@ -468,6 +468,8 @@ export function DebateDashboard() {
                     <span>PRO {l.pro_total} · CON {l.con_total}{l.syn_total != null ? ' · SYN ' + l.syn_total : ''} → {String(l.winner ?? '').toUpperCase()}</span>
                     <span>scorer: ARGUSCORE-4B</span>
                     {l.verification_backend && <span>nli: {asText(l.verification_backend)}</span>}
+                    {l.verification_sources?.length > 0 && <span>verify: {l.verification_sources.join(' + ')}</span>}
+                    {l.web_quota_exhausted && <span className="text-amber-400/70">web quota exhausted</span>}
                     {l.blind_passes != null && <span>passes: {l.blind_passes}</span>}
                     {l.label_disagreement != null && <span>bias δ: {l.label_disagreement}</span>}
                   </div>
@@ -698,7 +700,19 @@ export function DebateDashboard() {
                               )}>
                                 {v.side}
                               </span>
-                              <span className="font-['DM_Sans'] text-[11px] text-white/55 leading-snug">{v.claim}</span>
+                              <div className="flex-1 min-w-0">
+                                <span className="font-['DM_Sans'] text-[11px] text-white/55 leading-snug">{v.claim}</span>
+                                <div className="flex items-center gap-2 mt-0.5 flex-wrap">
+                                  <span className="font-['JetBrains_Mono'] text-[8px] px-1.5 py-0.2 rounded bg-white/[0.04] text-white/40 tracking-wider">
+                                    {v.verification_method || 'Local'}
+                                  </span>
+                                  {v.source_url && (
+                                    <a href={v.source_url} target="_blank" rel="noreferrer" className="font-['JetBrains_Mono'] text-[8px] text-cyan-400/70 hover:text-cyan-300 underline truncate max-w-[220px]">
+                                      {v.source_url}
+                                    </a>
+                                  )}
+                                </div>
+                              </div>
                             </div>
                           ))}
                         </div>
@@ -1087,6 +1101,7 @@ export function DebateDashboard() {
                                               </div>
                                               <span className="font-['JetBrains_Mono'] text-[11px] text-white/40">
                                                 {v.supported}/{v.claims_checked} verified
+                                                {v.verification_sources?.length ? ` · ${v.verification_sources.join(' + ')}` : ''}
                                               </span>
                                             </div>
                                             {v.refuted > 0 && (

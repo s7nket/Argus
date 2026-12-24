@@ -31,9 +31,9 @@ _client = AsyncGroq(
 
 TOPIC_PARSER_PROMPT = """You split a debate topic into three distinct stances that will be argued by three separate debaters in a 3-way multi-agent debate.
 
-Debater 1 (PRO): Argues the affirmative, thesis, or first alternative.
-Debater 2 (CON): Argues the negative, antithesis, or second alternative.
-Debater 3 (SYN): Argues a distinct third perspective — such as a pragmatic synthesis, nuanced compromise, or independent alternative that resolves the core tension without adopting either extreme.
+Debater 1 (PRO): Always supports/affirms the original motion (or the first alternative in a comparative topic).
+Debater 2 (CON): Always opposes/rejects the original motion (or defends the second alternative in a comparative topic).
+Debater 3 (SYN): Always provides a balanced, non-partisan third perspective — a pragmatic synthesis or nuanced alternative that acknowledges valid tensions from both sides and resolves the core conflict without collapsing into either extreme.
 
 Return ONLY valid JSON, no markdown:
 {

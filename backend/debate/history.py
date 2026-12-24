@@ -73,6 +73,16 @@ def _log_rows(record: dict, out: list, limit: int) -> bool:
         pro_g = audit.get("pro_grounding") or {}
         con_g = audit.get("con_grounding") or {}
         syn_g = audit.get("syn_grounding") or {}
+        derived_sources = list(audit.get("verification_sources") or [])
+        if not derived_sources:
+            for g in (pro_g, con_g, syn_g):
+                for s in (g.get("verification_sources") or []):
+                    if s not in derived_sources:
+                        derived_sources.append(s)
+        derived_quota = bool(
+            audit.get("web_quota_exhausted")
+            or any(g.get("web_quota_exhausted") for g in (pro_g, con_g, syn_g))
+        )
         out.append({
             "debate_id": record["id"],
             "created_at": record.get("created_at"),
@@ -84,6 +94,8 @@ def _log_rows(record: dict, out: list, limit: int) -> bool:
             "syn_total": (r.get("syn_scores") or {}).get("total") if r.get("syn_scores") else None,
             "scorer": audit.get("scorer"),
             "verification_backend": audit.get("verification_backend"),
+            "verification_sources": derived_sources or ["Local"],
+            "web_quota_exhausted": derived_quota,
             "blind_passes": audit.get("blind_passes"),
             "label_disagreement": audit.get("label_disagreement"),
             "pro_coverage": pro_g.get("coverage"),

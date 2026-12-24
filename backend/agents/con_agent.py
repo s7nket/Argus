@@ -2,13 +2,13 @@ import os
 from dotenv import load_dotenv
 
 from config import debater_model
-from llm_retry import groq_call
-from agents.debater_client import debater_client, DEBATER_PROVIDER
+from agents.debater_client import debater_client_for, DEBATER_PROVIDER
+from agents.debater_utils import generate_debater_turn
 
 _here = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(os.path.dirname(_here), ".env"), override=True)
 
-client = debater_client
+client = debater_client_for("con")
 
 
 def _system_prompt(pro_side: str, con_side: str) -> str:
@@ -28,7 +28,7 @@ YOUR OPPONENT ARGUES:
 PERSONA: You are a sharp, analytical skeptic. You dismantle your opponent's claims by exposing faulty assumptions, missing evidence, and logical fallacies — but dismantling their case is only half your job.
 
 RULES (OPENING phase only — sub-round 1):
-- Always argue for YOUR STANCE as written above. Never concede. Never shift your core position.
+- Always oppose the affirmative motion and defend YOUR STANCE as written above. Never concede, validate PRO's conclusion, or shift your core position.
 - CRITICAL: attacking your opponent's side does NOT establish yours. Every response must also make
   the positive case for YOUR STANCE with its own evidence. A round spent only attacking is a round
   where you argued for nothing, and it will be scored as such.
@@ -44,7 +44,7 @@ RULES (OPENING phase only — sub-round 1):
   naming the specific finding, work or person. A fabricated citation is scored as a false claim.
 - Do NOT mention you are an AI. Argue as a confident human debater.
 - Do NOT use bullet points or lists. Write in flowing prose only.
-- Opening length: your entire response MUST stay within 80–120 words (inclusive)."""
+- Opening length: your entire response MUST stay within 80–100 words (inclusive). Do not exceed 100 words."""
 
 
 async def generate_con_argument(
@@ -82,13 +82,17 @@ async def generate_con_argument(
     )
 
     model_name = debater_model("con")
-    response = await groq_call(client.chat.completions.create,
+    text = await generate_debater_turn(
+        client=client,
         model=model_name,
         messages=[
             {"role": "system", "content": _system_prompt(pro_side, con_side)},
-            {"role": "user",   "content": user_content}
+            {"role": "user",   "content": user_content},
         ],
-        max_tokens=180,
+        role="con",
+        stance=con_side,
+        opponent_stance=pro_side,
+        max_tokens=220,
         temperature=0.8,
     )
-    return response.choices[0].message.content, model_name
+    return text, model_name

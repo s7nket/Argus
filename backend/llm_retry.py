@@ -107,10 +107,15 @@ def _provider() -> str:
 
 
 def _init_groq_api_keys() -> list[str]:
-    keys = []
-    for var in ("GROQ_API_KEY", "GROQ_API_KEY_2", "GROQ_API_KEY_3"):
+    seen: set[str] = set()
+    keys: list[str] = []
+    for var in ("GROQ_API_KEY", "GROQ_API_KEY_2", "GROQ_API_KEY_3", "JUDGE_GROQ_API_KEY"):
         raw = os.getenv(var, "")
-        keys.extend(k.strip() for k in raw.split(",") if k.strip())
+        for k in raw.split(","):
+            k = k.strip()
+            if k and k not in seen:
+                seen.add(k)
+                keys.append(k)
     return keys
 
 
@@ -123,6 +128,7 @@ async def llm_call(fn, *args, **kwargs):
     provider = _provider()
     groq_keys = _init_groq_api_keys() if provider == "groq" else []
     current_key_idx = 0
+    dead_key_indices: set[int] = set()
 
     base_attempts = max(1, config.LLM_MAX_ATTEMPTS)
     attempts = base_attempts * max(1, len(groq_keys)) if provider == "groq" else base_attempts
@@ -145,11 +151,20 @@ async def llm_call(fn, *args, **kwargs):
                         "insufficient_quota" in text
                         or "billing" in text
                         or "please upgrade" in text
+                        or "upgrade to dev tier" in text
+                        or "tokens per day" in text
+                        or "requests per day" in text
                     ))
                 )
             )
             if quota_exceeded and len(groq_keys) > 1:
-                current_key_idx = (current_key_idx + 1) % len(groq_keys)
+                if status == 401:
+                    dead_key_indices.add(current_key_idx)
+                live_indices = [i for i in range(len(groq_keys)) if i not in dead_key_indices]
+                if not live_indices:
+                    raise
+                next_candidates = [i for i in live_indices if i > current_key_idx]
+                current_key_idx = next_candidates[0] if next_candidates else live_indices[0]
                 client = getattr(getattr(fn, "__self__", None), "_client", None)
                 if client is not None and hasattr(client, "api_key"):
                     client.api_key = groq_keys[current_key_idx]

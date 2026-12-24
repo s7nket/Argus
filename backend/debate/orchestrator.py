@@ -435,14 +435,20 @@ async def run_debate(websocket: WebSocket, topic: str, rounds: int = 2, human_si
             pass
 
     # ── Fire-and-forget fact-check helper ─────────────────────────────────
+    round_fc_tasks: list[asyncio.Task] = []
+    round_fc_reports: list[dict] = []
+
     def _make_fc_task(pro, con, syn, rn, sr):
         async def _run():
             try:
                 data = await fact_check_speeches(pro, con, rn, sr, syn_text=syn)
+                round_fc_reports.append(data)
                 await safe_send({"type": "fact_check", "round": rn, "sub_round": sr, "data": data})
             except Exception:
                 pass
-        return asyncio.create_task(_run())
+        t = asyncio.create_task(_run())
+        round_fc_tasks.append(t)
+        return t
 
 
 
@@ -493,6 +499,8 @@ async def run_debate(websocket: WebSocket, topic: str, rounds: int = 2, human_si
     for round_num in range(1, rounds + 1):
 
         exchange: list[dict] = []
+        round_fc_tasks.clear()
+        round_fc_reports.clear()
 
 
 
@@ -1310,6 +1318,9 @@ async def run_debate(websocket: WebSocket, topic: str, rounds: int = 2, human_si
 
 
 
+        if round_fc_tasks:
+            await asyncio.gather(*round_fc_tasks, return_exceptions=True)
+
         try:
 
             verdict = await judge_round(
@@ -1325,6 +1336,8 @@ async def run_debate(websocket: WebSocket, topic: str, rounds: int = 2, human_si
                 prior_con_texts=list(con_all_texts),
 
                 prior_syn_texts=list(syn_all_texts),
+
+                fact_checks=list(round_fc_reports),
 
             )
 

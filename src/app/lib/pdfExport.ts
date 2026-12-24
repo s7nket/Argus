@@ -255,13 +255,19 @@ export async function exportAndShareDebatePdf(data: DebateExportData): Promise<{
     const fatalWeakness = cleanPdfText(lAnalysis?.fatal_weakness || finalMsg.fatal_weakness || '');
 
     if (decisiveArg || fatalWeakness) {
-      ensureSpace(26);
       const colW = (contentWidth - 4) / 2;
+      doc.setFont(primaryFont, 'normal');
+      doc.setFontSize(7.5);
+      const wLines = doc.splitTextToSize(decisiveArg || 'Consistent argument grounding and verified factual evidence.', colW - 8);
+      const lLines = doc.splitTextToSize(fatalWeakness || 'Unverified assertions or lack of counterargument specificity.', colW - 8);
+      const boxH = Math.max(22, Math.max(wLines.length, lLines.length) * 3.8 + 11);
+
+      ensureSpace(boxH + 4);
 
       doc.setFillColor(proCardBg[0], proCardBg[1], proCardBg[2]);
       doc.setDrawColor(proCardBorder[0], proCardBorder[1], proCardBorder[2]);
       doc.setLineWidth(0.3);
-      doc.roundedRect(marginX, y, colW, 22, 1.5, 1.5, 'FD');
+      doc.roundedRect(marginX, y, colW, boxH, 1.5, 1.5, 'FD');
 
       doc.setFont(monoFont, 'bold');
       doc.setFontSize(7);
@@ -271,12 +277,11 @@ export async function exportAndShareDebatePdf(data: DebateExportData): Promise<{
       doc.setFont(primaryFont, 'normal');
       doc.setFontSize(7.5);
       doc.setTextColor(textBody[0], textBody[1], textBody[2]);
-      const wLines = doc.splitTextToSize(decisiveArg || 'Consistent argument grounding and verified factual evidence.', colW - 8);
-      doc.text(wLines.slice(0, 3), marginX + 4, y + 9.5);
+      doc.text(wLines, marginX + 4, y + 9.5);
 
       doc.setFillColor(conCardBg[0], conCardBg[1], conCardBg[2]);
       doc.setDrawColor(conCardBorder[0], conCardBorder[1], conCardBorder[2]);
-      doc.roundedRect(marginX + colW + 4, y, colW, 22, 1.5, 1.5, 'FD');
+      doc.roundedRect(marginX + colW + 4, y, colW, boxH, 1.5, 1.5, 'FD');
 
       doc.setFont(monoFont, 'bold');
       doc.setFontSize(7);
@@ -286,10 +291,9 @@ export async function exportAndShareDebatePdf(data: DebateExportData): Promise<{
       doc.setFont(primaryFont, 'normal');
       doc.setFontSize(7.5);
       doc.setTextColor(textBody[0], textBody[1], textBody[2]);
-      const lLines = doc.splitTextToSize(fatalWeakness || 'Unverified assertions or lack of counterargument specificity.', colW - 8);
-      doc.text(lLines.slice(0, 3), marginX + colW + 8, y + 9.5);
+      doc.text(lLines, marginX + colW + 8, y + 9.5);
 
-      y += 26;
+      y += boxH + 4;
     }
   }
 
@@ -390,6 +394,27 @@ export async function exportAndShareDebatePdf(data: DebateExportData): Promise<{
       const proUnsupported = audit.pro_unsupported_claims || [];
       const conUnsupported = audit.con_unsupported_claims || [];
       const fallacies = audit.fallacy_claims || [];
+      const derivedSources: string[] = Array.isArray(audit.verification_sources) && audit.verification_sources.length > 0
+        ? audit.verification_sources
+        : Array.from(new Set(
+            (['pro', 'con', 'syn'] as const)
+              .flatMap((s) => audit[`${s}_grounding`]?.verification_sources || [])
+          ));
+      const verifySources = derivedSources.length > 0 ? derivedSources.join(' + ') : 'Local';
+      const quotaExhausted = Boolean(
+        audit.web_quota_exhausted ||
+        (['pro', 'con', 'syn'] as const).some((s) => audit[`${s}_grounding`]?.web_quota_exhausted)
+      );
+      const covParts = (['pro', 'con', 'syn'] as const)
+        .map((s) => {
+          const g = audit[`${s}_grounding`];
+          if (!g || g.claims_checked == null) return null;
+          return `${s.toUpperCase()}: ${g.supported ?? 0}/${g.claims_checked} verified (cov ${g.coverage ?? 0})`;
+        })
+        .filter(Boolean);
+      const verifySummary = covParts.length > 0
+        ? `${verifySources}${quotaExhausted ? ' (web quota exhausted)' : ''}  |  ${covParts.join('  |  ')}`
+        : verifySources;
 
       const renderSection = (title: string, items: any[], color: [number, number, number]) => {
         if (!items || items.length === 0) return;
@@ -415,6 +440,7 @@ export async function exportAndShareDebatePdf(data: DebateExportData): Promise<{
         y += 3;
       };
 
+      renderSection(`Verification Source:`, [verifySummary], judgeIndigo);
       renderSection(`PRO Evidence Cited:`, proEvidence, proEmerald);
       renderSection(`CON Evidence Cited:`, conEvidence, conRose);
       if (audit.syn_evidence_cited?.length > 0) {
@@ -455,7 +481,7 @@ export async function exportAndShareDebatePdf(data: DebateExportData): Promise<{
       const header = `${speaker} - ${roundStr}`;
       const color = isPro ? proEmerald : isCon ? conRose : synAmber;
 
-      const text = cleanPdfText(msg.text || '');
+      const text = cleanPdfText(msg.text || '') || '(No response recorded for this turn.)';
       const lines = doc.splitTextToSize(text, contentWidth - 4);
       const textHeight = lines.length * 4;
 
